@@ -135,10 +135,6 @@ export async function createCollectorPayment(req, res, next) {
     const cuotaVigente =
       Number(member.usarCuotaIdeal ? member.cuotaIdeal : member.cuota) || 0;
 
-    // 🆕 Lógica corregida:
-    // - Si viene amount explícito -> se respeta.
-    // - Si NO viene amount y la estrategia es AUTO (FIFO) -> usar toda la deuda hasta ahora.
-    // - Si NO viene amount y es MANUAL -> por defecto una cuota (luego se ajusta si breakdown suma distinto).
     const hasExplicitAmount = Number(amount) > 0;
     const isAuto = String(strategy).toLowerCase() === "auto";
 
@@ -146,10 +142,8 @@ export async function createCollectorPayment(req, res, next) {
     if (hasExplicitAmount) {
       finalAmount = Number(amount);
     } else if (isAuto) {
-      // ⬅️ FIFO sin amount: cobrá TODO lo vencido hasta el período actual
       finalAmount = totalDueUpToNow;
     } else {
-      // manual sin amount -> por defecto una cuota (se puede ajustar luego con breakdown)
       finalAmount = cuotaVigente;
     }
 
@@ -228,7 +222,6 @@ export async function createCollectorPayment(req, res, next) {
         });
       }
 
-      // 🆕 Si NO vino amount explícito, ajustamos el monto del pago a la suma del breakdown
       if (!hasExplicitAmount && sum > 0) {
         finalAmount = sum;
       }
@@ -261,7 +254,6 @@ export async function createCollectorPayment(req, res, next) {
       }
       periodsApplied = Array.from(new Set(allocations.map((a) => a.period)));
     } else {
-      // AUTO (FIFO) — ahora usando finalAmount que ya puede ser totalDueUpToNow
       const { allocations: fifo } = fifoAllocateUntilNow(
         debtState,
         nowPeriod,
@@ -310,10 +302,7 @@ export async function createCollectorPayment(req, res, next) {
           message: `El período ${a.period} cambió y ya no admite ${a.amountApplied} (saldo: ${bal}). Refrescá y reintentá.`,
         });
       } else {
-        freshBal.set(
-          a.period,
-          Math.max(0, bal - a.amountApplied) // reserva lógica
-        );
+        freshBal.set(a.period, Math.max(0, bal - a.amountApplied));
       }
     }
 
@@ -357,39 +346,66 @@ export async function createCollectorPayment(req, res, next) {
     if (collectedAt) p.postedAt = new Date(collectedAt);
     await p.save({ session });
 
-    // 8) Ledger (doble partida por total)
+    // 8) Ledger (doble partida por total) — ✅ actualizado a naming nuevo
     const postedAt = p.postedAt || new Date();
+
+    const collectorName =
+      String(req.user?.name || req.user?.email || "").trim() || null;
+
+    const clientName =
+      String(member?.nombreTitular || member?.nombre || "").trim() || null;
+
+    // dims “comunes” para ambas líneas
+    const dimsBase = {
+      kind: "payment_collector",          // 👈 para poder filtrar luego
+      performedBy: String(myUserId),
+      executedByUserId: String(myUserId),
+      executedByName: collectorName,
+
+      // vínculo “naming” nuevo
+      fromUserId: null,                  // no hay user real “cliente”
+      fromUserName: clientName,
+      toUserId: new mongoose.Types.ObjectId(String(myUserId)),
+      toUserName: collectorName,
+
+      // ids clásicos
+      idCobrador: myCollectorId,
+      cobradorId: String(myCollectorId), // 👈 duplicado por compatibilidad
+      idCliente: Number(member.idCliente),
+      memberId: String(member._id),
+
+      canal: p.channel,
+      method: p.method,
+      periodsApplied: p.meta?.periodsApplied || [],
+      arrearsMonthsAtPayment: p.meta?.arrearsMonthsAtPayment ?? null,
+      intendedPeriod: p.intendedPeriod || null,
+      externalRef: p.externalRef || null,
+      cashSessionId: p.cashSessionId || null,
+    };
+
     await LedgerEntry.insertMany(
       [
         {
           paymentId: p._id,
           userId: myUserId,
+          kind: "payment_collector",
           side: "debit",
           accountCode: ACCOUNTS.CAJA_COBRADOR,
           amount: Math.abs(p.amount),
           currency: p.currency,
           postedAt,
-          dimensions: {
-            userId: new mongoose.Types.ObjectId(String(myUserId)),
-            idCobrador: p.collector.idCobrador,
-            idCliente: p.cliente.idCliente,
-            canal: p.channel,
-          },
+          dimensions: dimsBase,
         },
         {
           paymentId: p._id,
           userId: myUserId,
+          kind: "payment_collector",
           side: "credit",
           accountCode: ACCOUNTS.INGRESOS_CUOTAS,
           amount: Math.abs(p.amount),
           currency: p.currency,
           postedAt,
-          dimensions: {
-            userId: new mongoose.Types.ObjectId(String(myUserId)),
-            idCobrador: p.collector.idCobrador,
-            idCliente: p.cliente.idCliente,
-            canal: p.channel,
-          },
+          dimensions: dimsBase,
         },
       ],
       { session }
@@ -472,19 +488,14 @@ export async function createCollectorPayment(req, res, next) {
     try {
       await session.abortTransaction();
     } catch {}
-    // Idempotencia por índice único
     if (err?.code === 11000 && err?.keyPattern?.idempotencyKey) {
       try {
         const dup = await Payment.findOne({
           idempotencyKey: req.body?.idempotencyKey,
         }).lean();
-        const rx = dup
-          ? await Receipt.findOne({ paymentId: dup._id }).lean()
-          : null;
+        const rx = dup ? await Receipt.findOne({ paymentId: dup._id }).lean() : null;
         if (dup) {
-          return res
-            .status(200)
-            .json({ ok: true, data: serializePayment(dup, rx) });
+          return res.status(200).json({ ok: true, data: serializePayment(dup, rx) });
         }
       } catch {}
     }
@@ -493,6 +504,7 @@ export async function createCollectorPayment(req, res, next) {
     session.endSession();
   }
 }
+
 
 /* ============ GET /collector/pagos ============ */
 export async function listCollectorPayments(req, res, next) {

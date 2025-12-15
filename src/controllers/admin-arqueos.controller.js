@@ -3,17 +3,18 @@ import User from "../models/user.model.js";
 import LedgerEntry from "../models/ledger-entry.model.js";
 import Payment from "../models/payment.model.js";
 import Cliente from "../models/client.model.js";
+
 // ───────────────────── Helpers ─────────────────────
 const toInt = (v, d = 0) => {
   const n = Number.parseInt(v, 10);
   return Number.isFinite(n) ? n : d;
 };
-// ⬇️ Colocá esto arriba del archivo (o importá tu util real)
+
 function yyyymmAR(date) {
   const d = date instanceof Date ? date : new Date(date);
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
-  return `${y}-${m}`; // formato "YYYY-MM" como espera allocations.period
+  return `${y}-${m}`; // "YYYY-MM"
 }
 
 const toDir = (v) => (String(v || "").toLowerCase() === "asc" ? 1 : -1);
@@ -39,11 +40,7 @@ const DEFAULT_ACCOUNTS = ["CAJA_COBRADOR", "A_RENDIR_COBRADOR"];
 const CAJA_CHICA = "CAJA_CHICA"; // global
 const CAJA_GRANDE = "CAJA_GRANDE"; // global
 const CAJA_SUPERADMIN = "CAJA_SUPERADMIN"; // personal SA
-
-// Conjunto por defecto para superAdmin (incluye globales + su billetera personal)
 const SUPERADMIN_ACCOUNTS = [CAJA_GRANDE, CAJA_SUPERADMIN, CAJA_CHICA];
-
-// Roles con caja
 const BOX_ROLES = ["cobrador", "admin", "superAdmin"];
 
 // Detecta si un string parece ObjectId
@@ -56,6 +53,7 @@ const asObjectId = (s) => {
     return null;
   }
 };
+
 const monthNamesEs = [
   "enero",
   "febrero",
@@ -94,11 +92,11 @@ const diffInDays = (from, to) => {
   const ms = b.getTime() - a.getTime();
   return Math.max(0, Math.floor(ms / (1000 * 60 * 60 * 24)));
 };
+
 // Helper local para validar si algo "parece" un ObjectId
 const isObjectIdLike = (v) => {
   if (!v) return false;
   try {
-    // fuerza a string por las dudas
     new mongoose.Types.ObjectId(String(v));
     return true;
   } catch {
@@ -106,49 +104,31 @@ const isObjectIdLike = (v) => {
   }
 };
 
-// 🔧 Match unificado por usuario y cuentas
+// ───────────────────── Nueva lógica de match (SOLO NUEVO ESQUEMA) ─────────────────────
 // - admin / superAdmin: match estricto por userId
-// - cobrador: match por userId|fromUserId|toUserId ó por dimensions.idCobrador/cobradorId
+// - cobrador: match por userId|fromUserId|toUserId (ObjectId o string)
+// ❗️Sin legacy (NO dimensions.fromUserId / dimensions.toUserId / cobradorId)
 function buildUserLedgerMatch({ user, accounts, fromDt, toDt, side }) {
   const uid = new mongoose.Types.ObjectId(String(user._id));
+  const uidStr = String(uid);
 
-  const byUserId = [
-    { userId: uid },
-    { "dimensions.fromUserId": uid },
-    { "dimensions.toUserId": uid },
-  ];
-
-  const byCollectorId =
-    user.role === "cobrador" && user.idCobrador != null
-      ? [
-          {
-            $expr: {
-              $eq: [
-                { $toString: "$dimensions.idCobrador" },
-                { $toString: String(user.idCobrador) },
-              ],
-            },
-          },
-          {
-            $expr: {
-              $eq: [
-                { $toString: "$dimensions.cobradorId" },
-                { $toString: String(user.idCobrador) },
-              ],
-            },
-          },
-        ]
-      : [];
-
-  // Base por cuentas
   const match = { accountCode: { $in: accounts } };
 
   if (user.role === "admin" || user.role === "superAdmin") {
-    // Vinculación estricta por userId (las globales se consultan por endpoints específicos)
+    // estricto: caja propia por userId
     match.userId = uid;
   } else {
-    // Cobrador: laxo
-    match.$or = [...byUserId, ...byCollectorId];
+    // cobrador: cualquier movimiento donde participe (actor, origen o destino)
+    match.$or = [
+      { userId: uid },
+      { userId: uidStr },
+
+      { fromUserId: uid },
+      { fromUserId: uidStr },
+
+      { toUserId: uid },
+      { toUserId: uidStr },
+    ];
   }
 
   if (side === "debit" || side === "credit") match.side = side;
@@ -162,14 +142,19 @@ function buildUserLedgerMatch({ user, accounts, fromDt, toDt, side }) {
   return match;
 }
 
+// ───────────────────── Nueva lógica de transfer (SOLO NUEVO ESQUEMA) ─────────────────────
+//  - normaliza userId (ObjectId)
+//  - setea fromUserId/toUserId y fromAccountCode/toAccountCode en ROOT
+//  - dimensions: solo analíticas (NO IDs/cuentas canónicas)
+//  - soporta fromUserName/toUserName para listAdminLedgerEntries
 async function createLedgerTransfer({
   from, // { userId, accountCode }
   to, // { userId, accountCode }
   amount,
   currency = "ARS",
-  kind, // ej. "CAJA_CHICA_DEPOSITO"
+  kind, // ej. "commission_payout"
   note = "",
-  extraDims = {}, // { idCobrador, dateFrom, dateTo, performedBy, ... }
+  extraDims = {}, // { idCobrador, fromUserName, toUserName, executedByName, executedByUserId, ... }
   idemScope = "", // string para idempotencia contextual
 }) {
   if (!from?.userId || !to?.userId) {
@@ -183,58 +168,100 @@ async function createLedgerTransfer({
     throw new Error("createLedgerTransfer: monto inválido");
   }
 
+  const fromUid = new mongoose.Types.ObjectId(String(from.userId));
+  const toUid = new mongoose.Types.ObjectId(String(to.userId));
+
   const now = new Date();
   const paymentId = new mongoose.Types.ObjectId();
+
   const idemKey = [
     "xfer",
     kind || "GENERIC",
-    String(from.userId),
-    from.accountCode,
-    String(to.userId),
-    to.accountCode,
+    String(fromUid),
+    String(from.accountCode),
+    String(toUid),
+    String(to.accountCode),
     currency,
-    Math.floor(now.getTime() / 60000), // granularidad minuto
+    Math.floor(now.getTime() / 60000), // minuto
     idemScope || "",
   ].join(":");
 
   // Evitar duplicados (chequea línea destino DEBIT con el idemKey)
   const exists = await LedgerEntry.findOne({
     "dimensions.idemKey": idemKey,
-    userId: to.userId,
+    userId: toUid,
+    fromUserId: fromUid,
+    toUserId: toUid,
     accountCode: to.accountCode,
     side: "debit",
     currency,
   }).lean();
+
   if (exists) return { ok: true, skipped: true, paymentId, idemKey };
 
+  // dimensions: analíticas (NO permitir pisar canónicos)
   const dims = {
-    kind: kind || "GENERIC",
+    ...extraDims,
+
+    kind: kind || extraDims.kind || "GENERIC",
     note,
     idemKey,
-    fromUserId: from.userId,
-    toUserId: to.userId,
-    ...extraDims,
+
+    executedByUserId: extraDims.executedByUserId
+      ? String(extraDims.executedByUserId)
+      : String(fromUid),
+
+    executedByName:
+      typeof extraDims.executedByName === "string" && extraDims.executedByName.trim()
+        ? extraDims.executedByName.trim()
+        : null,
+
+    fromUserName:
+      typeof extraDims.fromUserName === "string" && extraDims.fromUserName.trim()
+        ? extraDims.fromUserName.trim()
+        : null,
+
+    toUserName:
+      typeof extraDims.toUserName === "string" && extraDims.toUserName.trim()
+        ? extraDims.toUserName.trim()
+        : null,
   };
 
   const creditOut = {
     paymentId,
-    userId: from.userId,
-    accountCode: from.accountCode,
+    userId: fromUid,
+    kind: kind || "GENERIC",
     side: "credit",
+    accountCode: from.accountCode,
     amount: amt,
     currency,
     postedAt: now,
+
+    // ✅ canónicos (ROOT)
+    fromUserId: fromUid,
+    toUserId: toUid,
+    fromAccountCode: String(from.accountCode),
+    toAccountCode: String(to.accountCode),
+
     dimensions: dims,
   };
 
   const debitIn = {
     paymentId,
-    userId: to.userId,
-    accountCode: to.accountCode,
+    userId: toUid,
+    kind: kind || "GENERIC",
     side: "debit",
+    accountCode: to.accountCode,
     amount: amt,
     currency,
     postedAt: now,
+
+    // ✅ canónicos (ROOT)
+    fromUserId: fromUid,
+    toUserId: toUid,
+    fromAccountCode: String(from.accountCode),
+    toAccountCode: String(to.accountCode),
+
     dimensions: dims,
   };
 
@@ -245,13 +272,7 @@ async function createLedgerTransfer({
   return { ok: true, paymentId, idemKey, entryIds: entries.map((e) => e._id) };
 }
 
-async function getBalance({
-  userId,
-  accountCode,
-  currency = "ARS",
-  fromDt,
-  toDt,
-}) {
+async function getBalance({ userId, accountCode, currency = "ARS", fromDt, toDt }) {
   const match = {
     userId: new mongoose.Types.ObjectId(String(userId)),
     accountCode,
@@ -304,14 +325,13 @@ export async function listArqueosUsuarios(req, res, next) {
     const page = Math.max(toInt(req.query.page, 1), 1);
     const limit = Math.max(Math.min(toInt(req.query.limit || 25, 25), 200), 1);
     const q = String(req.query.q || "").trim();
-    const roleFilter = String(req.query.role || "").trim(); // "admin" | "superAdmin" | "cobrador" | "global" | ""
+    const roleFilter = String(req.query.role || "").trim();
     const sortByParam = String(req.query.sortBy || "totalBalance");
-    const sortDirParam = toDir(req.query.sortDir || "desc"); // 1 = asc, -1 = desc
-    const orderMode = String(req.query.orderMode || "default"); // "default" | "hierarchy"
+    const sortDirParam = toDir(req.query.sortDir || "desc");
+    const orderMode = String(req.query.orderMode || "default");
 
     const viewerRole = String(req.user?.role || "").trim();
 
-    // Quiénes pueden listar "usuarios" reales (las cajas globales se inyectan aparte)
     const ALLOWED_BY_VIEWER =
       viewerRole === "superAdmin"
         ? ["superAdmin", "admin", "cobrador"]
@@ -331,7 +351,6 @@ export async function listArqueosUsuarios(req, res, next) {
     const fromDt = parseISODate(req.query.dateFrom);
     const toDt = parseISODate(req.query.dateTo, true);
 
-    // ---------- Filtro de usuarios reales
     const userMatch = { role: { $in: ALLOWED_BY_VIEWER } };
     if (roleFilter && ALLOWED_BY_VIEWER.includes(roleFilter)) {
       userMatch.role = roleFilter;
@@ -345,19 +364,17 @@ export async function listArqueosUsuarios(req, res, next) {
       ];
     }
 
-    // ---------- Pipeline base (no paginamos aún; inyectamos globales y luego paginamos)
     const base = [
       { $match: userMatch },
       {
         $lookup: {
           from: LedgerEntry.collection.name,
-          let: { uid: "$_id", urole: "$role", idCob: "$idCobrador" },
+          let: { uid: "$_id", urole: "$role" },
           pipeline: [
             {
               $match: {
                 $expr: {
                   $and: [
-                    // 1) Cuentas por rol (si no hay override)
                     {
                       $in: [
                         "$accountCode",
@@ -365,15 +382,12 @@ export async function listArqueosUsuarios(req, res, next) {
                           ? accountCodesOverride
                           : {
                               $cond: [
-                                // admin => sólo cuenta destino (p.ej. CAJA_ADMIN o DEST_DEFAULT)
                                 { $eq: ["$$urole", "admin"] },
                                 [destAccountCode],
                                 {
                                   $cond: [
-                                    // superAdmin => SOLO personal: CAJA_SUPERADMIN (NUNCA GRANDE acá)
                                     { $eq: ["$$urole", "superAdmin"] },
                                     ["CAJA_SUPERADMIN"],
-                                    // cobrador => cuentas por defecto
                                     DEFAULT_ACCOUNTS,
                                   ],
                                 },
@@ -382,9 +396,7 @@ export async function listArqueosUsuarios(req, res, next) {
                       ],
                     },
 
-                    // 2) Vinculación por usuario:
-                    //    - admin/superAdmin: SOLO userId == uid
-                    //    - cobrador: userId|fromUserId|toUserId == uid  OR  dimensions.idCobrador/cobradorId == idCob
+                    // ✅ SOLO NUEVO ESQUEMA
                     {
                       $cond: [
                         { $in: ["$$urole", ["admin", "superAdmin"]] },
@@ -404,36 +416,14 @@ export async function listArqueosUsuarios(req, res, next) {
                             },
                             {
                               $eq: [
-                                { $toString: "$dimensions.fromUserId" },
+                                { $toString: "$fromUserId" },
                                 { $toString: "$$uid" },
                               ],
                             },
                             {
                               $eq: [
-                                { $toString: "$dimensions.toUserId" },
+                                { $toString: "$toUserId" },
                                 { $toString: "$$uid" },
-                              ],
-                            },
-                            {
-                              $and: [
-                                { $ne: ["$$idCob", null] },
-                                {
-                                  $eq: [
-                                    { $toString: "$dimensions.idCobrador" },
-                                    { $toString: "$$idCob" },
-                                  ],
-                                },
-                              ],
-                            },
-                            {
-                              $and: [
-                                { $ne: ["$$idCob", null] },
-                                {
-                                  $eq: [
-                                    { $toString: "$dimensions.cobradorId" },
-                                    { $toString: "$$idCob" },
-                                  ],
-                                },
                               ],
                             },
                           ],
@@ -441,7 +431,6 @@ export async function listArqueosUsuarios(req, res, next) {
                       ],
                     },
 
-                    // 3) Rango de fechas (opcional)
                     ...(fromDt || toDt
                       ? [
                           {
@@ -533,7 +522,6 @@ export async function listArqueosUsuarios(req, res, next) {
 
     const totalReal = countRes?.[0]?.n || 0;
 
-    // ---------- Inyección de "usuarios virtuales" (cajas globales) cuando el viewer es SA
     let merged = realItems;
     let globalsAdded = 0;
 
@@ -593,7 +581,6 @@ export async function listArqueosUsuarios(req, res, next) {
         return { boxes, totalBalance, lastMovementAt, paymentsCount };
       };
 
-      // ⬅️ AHORA traemos también BANCO_NACION y TARJETA_NARANJA
       const [chica, grande, bancoNacion, tarjetaNaranja] = await Promise.all([
         makeGlobalBoxes("CAJA_CHICA"),
         makeGlobalBoxes("CAJA_GRANDE"),
@@ -667,7 +654,6 @@ export async function listArqueosUsuarios(req, res, next) {
       merged = [...realItems, ...filteredGlobals];
     }
 
-    // ---------- Orden final (jerárquico si se solicita)
     function orderRank(row) {
       const id = String(row?._id || "");
       const role = String(row?.role || "");
@@ -689,7 +675,6 @@ export async function listArqueosUsuarios(req, res, next) {
             const rb = orderRank(b);
             if (ra !== rb) return ra - rb;
 
-            // Dentro del bloque, usamos el sort original pedido por query
             const av = a[sortBy] ?? (sortBy === "name" ? "" : 0);
             const bv = b[sortBy] ?? (sortBy === "name" ? "" : 0);
             if (av < bv) return sortDirParam;
@@ -698,7 +683,6 @@ export async function listArqueosUsuarios(req, res, next) {
           })
         : merged;
 
-    // ---------- Paginado final
     const total = totalReal + globalsAdded;
     const start = (page - 1) * limit;
     const end = start + limit;
@@ -722,7 +706,7 @@ export async function listArqueosUsuarios(req, res, next) {
             ? "global"
             : null,
         accountCodes: accountCodesOverride || {
-          superAdmin: ["CAJA_SUPERADMIN"], // <- SA no suma GRANDE aquí
+          superAdmin: ["CAJA_SUPERADMIN"],
           admin: [destAccountCode],
           cobrador: DEFAULT_ACCOUNTS,
         },
@@ -776,22 +760,14 @@ export async function getArqueoUsuarioDetalle(req, res, next) {
     const sortBy = SORTABLE.has(sortByParam) ? sortByParam : "postedAt";
     const sortStage = { $sort: { [sortBy]: sortDirParam, _id: sortDirParam } };
 
-    /* ────────────────────── RAMA: CAJAS GLOBALES ──────────────────────
-       IDs como: "GLOBAL:CAJA_GRANDE", "GLOBAL:BANCO_NACION", etc.
-       No hay usuario real, filtramos directamente por accountCode.
-    ------------------------------------------------------------------ */
     const isGlobal = rawUserId.startsWith("GLOBAL:");
 
     if (isGlobal) {
       const globalCode = rawUserId.replace(/^GLOBAL:/, "").trim();
 
-      // Cuentas efectivas para la caja global:
-      // - Si viene override, se respetan.
-      // - Si no, se toma el código global de la fila.
       const effectiveAccounts =
         accountCodesOverride.length > 0 ? accountCodesOverride : [globalCode];
 
-      // Match básico por cuenta, fechas y side (si viene)
       const match = {
         accountCode: { $in: effectiveAccounts },
       };
@@ -838,6 +814,12 @@ export async function getArqueoUsuarioDetalle(req, res, next) {
           $project: {
             _id: 1,
             paymentId: 1,
+            kind: 1,
+            userId: 1,
+            fromUserId: 1,
+            toUserId: 1,
+            fromAccountCode: 1,
+            toAccountCode: 1,
             side: 1,
             accountCode: 1,
             amount: 1,
@@ -869,7 +851,6 @@ export async function getArqueoUsuarioDetalle(req, res, next) {
       };
       const total = countRes?.[0]?.n || 0;
 
-      // "Usuario" virtual para header
       const user = {
         _id: rawUserId,
         name: `${globalCode} (GLOBAL)`,
@@ -899,10 +880,9 @@ export async function getArqueoUsuarioDetalle(req, res, next) {
       });
     }
 
-    /* ────────────────────── RAMA: USUARIOS REALES ────────────────────── */
-
-    // Resolver usuario real
+    // ────────────────────── RAMA: USUARIOS REALES ──────────────────────
     let user = null;
+
     if (rawUserId) {
       user = await User.findById(rawUserId)
         .select("_id name email role idCobrador")
@@ -921,6 +901,7 @@ export async function getArqueoUsuarioDetalle(req, res, next) {
       return res
         .status(400)
         .json({ ok: false, message: "Usuario no encontrado" });
+
     if (!BOX_ROLES.includes(user.role))
       return res
         .status(403)
@@ -930,10 +911,10 @@ export async function getArqueoUsuarioDetalle(req, res, next) {
       accountCodesOverride.length > 0
         ? accountCodesOverride
         : user.role === "admin"
-        ? [destAccountCode] // CAJA_ADMIN (u otra dest)
+        ? [destAccountCode]
         : user.role === "superAdmin"
-        ? SUPERADMIN_ACCOUNTS // ⬅️ CAJA_GRANDE + CAJA_SUPERADMIN (personal del SA)
-        : DEFAULT_ACCOUNTS; // cobrador
+        ? SUPERADMIN_ACCOUNTS
+        : DEFAULT_ACCOUNTS;
 
     const match = buildUserLedgerMatch({
       user,
@@ -974,6 +955,12 @@ export async function getArqueoUsuarioDetalle(req, res, next) {
         $project: {
           _id: 1,
           paymentId: 1,
+          kind: 1,
+          userId: 1,
+          fromUserId: 1,
+          toUserId: 1,
+          fromAccountCode: 1,
+          toAccountCode: 1,
           side: 1,
           accountCode: 1,
           amount: 1,
@@ -1028,6 +1015,8 @@ export async function getArqueoUsuarioDetalle(req, res, next) {
   }
 }
 
+
+
 /* ======================= 3) Crear arqueo (mueve fondos) ======================= */
 /**
  * POST /api/admin/arqueos/usuarios/arqueo
@@ -1038,7 +1027,7 @@ export async function crearArqueoUsuario(req, res, next) {
     const {
       userId: bodyUserId,
       idCobrador,
-      note,
+      note = "",
       accountCodes,
       dateFrom: df,
       dateTo: dt,
@@ -1046,7 +1035,15 @@ export async function crearArqueoUsuario(req, res, next) {
       minAmount = 1,
     } = req.body || {};
 
-    // 1) Cobrador origen
+    // 0) permisos mínimos
+    const viewerRole = String(req.user?.role || "").trim();
+    if (!["admin", "superAdmin"].includes(viewerRole)) {
+      return res
+        .status(403)
+        .json({ ok: false, message: "Permisos insuficientes" });
+    }
+
+    // 1) Cobrador origen (puede ser cobrador/admin/superAdmin si tiene caja)
     let cobradorUser = null;
     if (bodyUserId) {
       cobradorUser = await User.findById(bodyUserId)
@@ -1061,38 +1058,50 @@ export async function crearArqueoUsuario(req, res, next) {
           .select("_id name email role idCobrador")
           .lean());
     }
-    if (!cobradorUser)
+
+    if (!cobradorUser) {
       return res
         .status(400)
         .json({ ok: false, message: "Usuario cobrador no encontrado" });
-    if (!BOX_ROLES.includes(cobradorUser.role))
+    }
+    if (!BOX_ROLES.includes(cobradorUser.role)) {
       return res
         .status(403)
-        .json({ ok: false, message: "Rol de cobrador sin caja habilitada" });
+        .json({ ok: false, message: "Rol sin caja habilitada" });
+    }
 
-    // 2) Admin ejecutor
+    // 2) Admin ejecutor (destino)
     const adminUserId = req.user?._id
       ? new mongoose.Types.ObjectId(String(req.user._id))
       : null;
-    if (!adminUserId)
+
+    if (!adminUserId) {
       return res
         .status(403)
         .json({ ok: false, message: "Sesión admin requerida" });
+    }
+
+    const executorName =
+      String(req.user?.name || req.user?.email || "").trim() || null;
+
+    const cobradorName =
+      String(cobradorUser?.name || cobradorUser?.email || "").trim() ||
+      (cobradorUser?.idCobrador != null
+        ? `Cobrador ${cobradorUser.idCobrador}`
+        : null);
 
     // 3) Cuentas y ventana
-    const accts =
-      String(accountCodes || "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean).length > 0
-        ? String(accountCodes)
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : DEFAULT_ACCOUNTS;
+    const parsed = String(accountCodes || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
 
-    const destAcct = (destAccountCode || DEST_DEFAULT).trim() || DEST_DEFAULT;
-    if (destAcct === "CAJA_COBRADOR") {
+    const accts = parsed.length > 0 ? parsed : DEFAULT_ACCOUNTS;
+
+    const destAcct =
+      String(destAccountCode || DEST_DEFAULT).trim() || DEST_DEFAULT;
+
+    if (!destAcct || destAcct === "CAJA_COBRADOR") {
       return res
         .status(400)
         .json({ ok: false, message: "Cuenta destino inválida" });
@@ -1101,20 +1110,27 @@ export async function crearArqueoUsuario(req, res, next) {
     const fromDt = parseISODate(df);
     const toDt = parseISODate(dt, true);
 
-    // 4) Saldo por moneda del cobrador (match coherente con listados)
-    const matchCollector = buildUserLedgerMatch({
-      user: cobradorUser,
-      accounts: accts,
-      fromDt,
-      toDt,
-      side: undefined,
-    });
+    // 4) Saldo por cuenta+moneda del ORIGEN
+    // ✅ SOLO NUEVO ESQUEMA: el saldo real de la caja sale de las líneas cuyo userId = dueño de la caja
+    const matchCollector = {
+      userId: new mongoose.Types.ObjectId(String(cobradorUser._id)),
+      accountCode: { $in: accts },
+      ...(fromDt || toDt
+        ? {
+            postedAt: {
+              ...(fromDt ? { $gte: fromDt } : {}),
+              ...(toDt ? { $lte: toDt } : {}),
+            },
+          }
+        : {}),
+    };
 
-    const byCurrency = await LedgerEntry.aggregate([
+    // saldo por currency + accountCode
+    const byAcctCurrency = await LedgerEntry.aggregate([
       { $match: matchCollector },
       {
         $group: {
-          _id: { currency: "$currency" },
+          _id: { currency: "$currency", accountCode: "$accountCode" },
           debits: debitExpr,
           credits: creditExpr,
         },
@@ -1123,17 +1139,27 @@ export async function crearArqueoUsuario(req, res, next) {
         $project: {
           _id: 0,
           currency: "$_id.currency",
+          accountCode: "$_id.accountCode",
           balance: { $subtract: ["$debits", "$credits"] },
         },
       },
     ]).allowDiskUse(true);
 
-    const positives = byCurrency
+    const minAmt = Number(minAmount || 0);
+
+    const positives = (byAcctCurrency || [])
       .map((r) => ({
         currency: r.currency || "ARS",
+        accountCode: String(r.accountCode || "").trim(),
         balance: Number(r.balance || 0),
       }))
-      .filter((r) => r.balance > 0 && r.balance >= Number(minAmount || 0));
+      .filter(
+        (r) =>
+          r.accountCode &&
+          Number.isFinite(r.balance) &&
+          r.balance > 0 &&
+          r.balance >= (Number.isFinite(minAmt) ? minAmt : 0)
+      );
 
     const totalPos = positives.reduce((a, r) => a + r.balance, 0);
 
@@ -1142,88 +1168,52 @@ export async function crearArqueoUsuario(req, res, next) {
         ok: false,
         message:
           "No hay saldo positivo para transferir desde la caja del cobrador.",
-        details: { perCurrency: byCurrency },
+        details: { perAcctCurrency: byAcctCurrency },
       });
     }
 
-    // 5) Asientos idempotentes — userId correcto por línea
-    const now = new Date();
+    // 5) Transferencias idempotentes (una por accountCode+currency con saldo positivo)
     const created = [];
+    const idCob = Number(cobradorUser.idCobrador ?? idCobrador);
+    const safeIdCob = Number.isFinite(idCob) ? idCob : null;
 
     for (const row of positives) {
-      const { currency, balance } = row;
+      const { currency, balance, accountCode } = row;
 
-      const idemKey = `arqueo:${String(cobradorUser._id)}:${String(
-        adminUserId
-      )}:${destAcct}:${currency}:${Math.floor(now.getTime() / 60000)}`;
-
-      // idempotencia: chequeo en la línea destino (debit)
-      const exists = await LedgerEntry.findOne({
-        "dimensions.idemKey": idemKey,
-        accountCode: destAcct,
-        side: "debit",
+      const out = await createLedgerTransfer({
+        from: { userId: cobradorUser._id, accountCode }, // ✅ ORIGEN (dueño real del saldo)
+        to: { userId: adminUserId, accountCode: destAcct }, // ✅ DESTINO (admin)
+        amount: balance,
         currency,
-        userId: adminUserId,
-      }).lean();
-      if (exists) continue;
-
-      const syntheticPaymentId = new mongoose.Types.ObjectId();
-
-      const dimBase = {
-        idCobrador: Number(cobradorUser.idCobrador ?? idCobrador) ?? null,
-        performedBy: adminUserId,
-        note: note || "",
-        dateFrom: df || null,
-        dateTo: dt || null,
         kind: "ARQUEO_MANUAL",
-        idemKey,
-      };
-
-      // ⚠️ LÍNEA 1: CREDIT en CAJA_COBRADOR
-      // - userId = admin (ejecutor) para que el listado muestre Admin → Cobrador
-      // - vinculamos al cobrador por dimensions.idCobrador
-      const creditOut = {
-        paymentId: syntheticPaymentId,
-        userId: adminUserId, // ← clave para naming correcto
-        accountCode: "CAJA_COBRADOR",
-        side: "credit",
-        amount: balance,
-        currency,
-        postedAt: now,
-        dimensions: {
-          ...dimBase,
-          fromUserId: adminUserId, // dirección: Admin → Cobrador (vista)
-          toUserId: cobradorUser._id,
+        note,
+        extraDims: {
+          // analíticas (permitidas)
+          idCobrador: safeIdCob,
+          executedByUserId: String(adminUserId),
+          executedByName: executorName,
+          fromUserName: cobradorName,
+          toUserName: executorName,
+          dateFrom: df || null,
+          dateTo: dt || null,
+          scope: "ARQUEO_USUARIO",
         },
-      };
-
-      // LÍNEA 2: DEBIT en cuenta destino (p.ej. CAJA_ADMIN) con userId = admin
-      const debitIn = {
-        paymentId: syntheticPaymentId,
-        userId: adminUserId,
-        accountCode: destAcct,
-        side: "debit",
-        amount: balance,
-        currency,
-        postedAt: now,
-        dimensions: {
-          ...dimBase,
-          fromUserId: cobradorUser._id, // vista: Cobrador → Admin en CAJA_ADMIN (debit)
-          toUserId: adminUserId,
-        },
-      };
-
-      const entries = await LedgerEntry.insertMany([creditOut, debitIn], {
-        ordered: true,
+        // idemScope estable + createLedgerTransfer agrega bucket por minuto
+        idemScope: `arqueo:${String(cobradorUser._id)}:${String(
+          adminUserId
+        )}:${destAcct}:${accountCode}:${currency}:${df || ""}:${dt || ""}`,
       });
+
+      if (out?.skipped) continue;
 
       created.push({
         currency,
         balance,
-        from: { userId: adminUserId, accountCode: "CAJA_COBRADOR" }, // (owner lógico mostrado)
+        from: { userId: cobradorUser._id, accountCode },
         to: { userId: adminUserId, accountCode: destAcct },
-        paymentId: syntheticPaymentId,
-        entryIds: entries.map((e) => e._id),
+        paymentId: out.paymentId,
+        idemKey: out.idemKey,
+        entryIds: out.entryIds || [],
       });
     }
 
@@ -1236,12 +1226,14 @@ export async function crearArqueoUsuario(req, res, next) {
         totalPosAntes: totalPos,
         cuentasOrigen: accts,
         cuentaDestino: destAcct,
+        ventana: { dateFrom: df || null, dateTo: dt || null },
       },
     });
   } catch (err) {
     next(err);
   }
 }
+
 
 /**
  * GET /api/admin/arqueos/usuarios/clientes
@@ -1513,7 +1505,7 @@ export async function listArqueoUsuarioClientes(req, res, next) {
                   in: { $add: [{ $multiply: ["$$y", 100] }, "$$m"] },
                 },
               },
-              { $subtract: [NOW_NUM, 1] }, // si nunca pagó, consideramos "al mes anterior"
+              { $subtract: [NOW_NUM, 1] },
             ],
           },
         },
@@ -1540,7 +1532,7 @@ export async function listArqueoUsuarioClientes(req, res, next) {
               {
                 $or: [
                   { $gte: ["$billing.paidNow", "$billing.chargeNow"] },
-                  { $gt: ["$__maxNum", NOW_NUM] }, // tiene meses por adelantado
+                  { $gt: ["$__maxNum", NOW_NUM] },
                 ],
               },
               "paid",
@@ -1562,9 +1554,8 @@ export async function listArqueoUsuarioClientes(req, res, next) {
       ...(!FULL ? [{ $skip: (page - 1) * limit }, { $limit: limit }] : []),
     ];
 
-    // ⚠️ usar el modelo correcto: Cliente (no Client)
     const [items, totalRes] = await Promise.all([
-      Cliente.aggregate(pipeline).allowDiskUse(true), // <- antes: Client.aggregate
+      Cliente.aggregate(pipeline).allowDiskUse(true),
       Cliente.aggregate([
         { $match: matchStage },
         { $group: { _id: "$idCliente" } },
@@ -1585,11 +1576,11 @@ export async function listArqueoUsuarioClientes(req, res, next) {
       full: FULL ? 1 : 0,
     });
   } catch (err) {
-    // log útil para depurar en server
     console.error("listArqueoUsuarioClientes error:", err);
     next(err);
   }
 }
+
 // GET /api/admin/arqueos/usuarios/clientes-csv
 export async function exportCollectorClientsCSV(req, res, next) {
   try {
@@ -1648,14 +1639,11 @@ export async function exportCollectorClientsCSV(req, res, next) {
 
     // ── pipeline: TODOS los miembros del cobrador; agrupamos por grupo (idCliente)
     const rows = await Cliente.aggregate([
-      // match por cobrador (sin rol)
       {
         $match: {
           $expr: { $eq: [{ $toString: "$idCobrador" }, String(cid)] },
         },
       },
-
-      // normalizaciones + flags
       {
         $addFields: {
           __isActiveMember: {
@@ -1670,7 +1658,6 @@ export async function exportCollectorClientsCSV(req, res, next) {
               false,
             ],
           },
-          // rank: prioriza TITULAR (case-insensitive), luego integrante 0, luego el resto
           __rankTitular: {
             $cond: [
               {
@@ -1724,8 +1711,6 @@ export async function exportCollectorClientsCSV(req, res, next) {
           },
         },
       },
-
-      // ordenar para elegir representante del grupo (TITULAR primero)
       {
         $sort: {
           idCliente: 1,
@@ -1735,8 +1720,6 @@ export async function exportCollectorClientsCSV(req, res, next) {
           _id: 1,
         },
       },
-
-      // agrupar por grupo; contar activos para aplicar activeOnly
       {
         $group: {
           _id: "$idCliente",
@@ -1744,11 +1727,7 @@ export async function exportCollectorClientsCSV(req, res, next) {
           activosEnGrupo: { $sum: { $cond: ["$__isActiveMember", 1, 0] } },
         },
       },
-
-      // si activeOnly=1, quedate solo con grupos que tengan al menos 1 activo
       ...(activeOnly ? [{ $match: { activosEnGrupo: { $gt: 0 } } }] : []),
-
-      // proyección CSV
       {
         $project: {
           _id: 0,
@@ -1770,11 +1749,9 @@ export async function exportCollectorClientsCSV(req, res, next) {
           },
         },
       },
-
       { $sort: { titular: 1, idCliente: 1 } },
     ]).allowDiskUse(true);
 
-    // ── CSV
     const headers = [
       "idCliente",
       "Titular",
@@ -1841,11 +1818,9 @@ export async function depositoCajaChica(req, res, next) {
       return res.status(400).json({ ok: false, message: "Falta adminUserId" });
     }
 
-    const admin = await User.findById(adminUserId).select("_id role").lean();
+    const admin = await User.findById(adminUserId).select("_id role name email").lean();
     if (!admin || admin.role !== "admin") {
-      return res
-        .status(400)
-        .json({ ok: false, message: "adminUserId inválido" });
+      return res.status(400).json({ ok: false, message: "adminUserId inválido" });
     }
 
     // Seguridad: el propio admin o un superAdmin
@@ -1855,7 +1830,9 @@ export async function depositoCajaChica(req, res, next) {
       return res.status(403).json({ ok: false, message: "Sin permisos" });
     }
 
-    // 👉 Mover TODO el saldo de CAJA_ADMIN
+    const adminName = String(admin?.name || admin?.email || "").trim() || null;
+    const executorName = String(req.user?.name || req.user?.email || "").trim() || null;
+
     const saldoAdmin = await getBalance({
       userId: admin._id,
       accountCode: DEST_DEFAULT, // CAJA_ADMIN
@@ -1872,14 +1849,20 @@ export async function depositoCajaChica(req, res, next) {
     }
 
     const out = await createLedgerTransfer({
-      from: { userId: admin._id, accountCode: DEST_DEFAULT }, // CAJA_ADMIN
+      from: { userId: admin._id, accountCode: DEST_DEFAULT },
       to: { userId: admin._id, accountCode: CAJA_CHICA },
       amount,
       currency,
       kind: "CAJA_CHICA_DEPOSITO_ALL",
       note,
-      idemScope: `ALL:${admin._id}`,
-      extraDims: { performedBy: req.user?._id || null },
+      idemScope: `ALL:${String(admin._id)}:${currency}`,
+      extraDims: {
+        performedBy: String(req.user?._id || ""),
+        executedByUserId: String(req.user?._id || admin._id),
+        executedByName: executorName,
+        fromUserName: adminName,
+        toUserName: adminName,
+      },
     });
 
     return res.status(201).json({ ok: true, movedAll: true, amount, ...out });
@@ -1908,16 +1891,18 @@ export async function ingresoCajaGrande(req, res, next) {
       note = "",
     } = req.body || {};
 
-    // Dueño de la bóveda (CAJA_GRANDE)
     const vaultOwnerId = toSuperAdminUserId || req.user._id;
-    const sa = await User.findById(vaultOwnerId).select("_id role").lean();
+
+    // traemos name/email también para naming
+    const sa = await User.findById(vaultOwnerId).select("_id role name email").lean();
     if (!sa || sa.role !== "superAdmin") {
-      return res
-        .status(400)
-        .json({ ok: false, message: "toSuperAdminUserId inválido" });
+      return res.status(400).json({ ok: false, message: "toSuperAdminUserId inválido" });
     }
 
-    // 1) Sumar CHICA como GLOBAL: por accountCode+currency, sin filtrar userId
+    const executorName = String(req.user?.name || req.user?.email || "").trim() || null;
+    const saName = String(sa?.name || sa?.email || "").trim() || null;
+
+    // 1) Sumar CHICA como GLOBAL (por accountCode+currency, sin filtrar userId)
     const byAdmin = await LedgerEntry.aggregate([
       { $match: { accountCode: CAJA_CHICA, currency } },
       { $group: { _id: "$userId", debits: debitExpr, credits: creditExpr } },
@@ -1929,13 +1914,10 @@ export async function ingresoCajaGrande(req, res, next) {
         },
       },
       { $match: { balance: { $gt: 0 } } },
-      { $sort: { balance: -1 } }, // dreno simple: primero el que más tiene
+      { $sort: { balance: -1 } },
     ]);
 
-    const totalAvailable = byAdmin.reduce(
-      (acc, it) => acc + Number(it.balance || 0),
-      0
-    );
+    const totalAvailable = byAdmin.reduce((acc, it) => acc + Number(it.balance || 0), 0);
 
     let requested = Number(amountRaw);
     const wantAll = String(moveAll || "") === "1" || !Number(requested);
@@ -1952,34 +1934,63 @@ export async function ingresoCajaGrande(req, res, next) {
     if (requested > totalAvailable + 1e-9) {
       return res.status(409).json({
         ok: false,
-        message: `El monto solicitado excede el saldo en CAJA_CHICA (GLOBAL).`,
+        message: "El monto solicitado excede el saldo en CAJA_CHICA (GLOBAL).",
         available: totalAvailable,
         requested,
       });
     }
 
-    // 2) Transferir CHICA(admin) -> GRANDE(SA) hasta cubrir 'requested'
+    // 1.1) resolver nombres en 1 query
+    const adminIds = byAdmin.map((x) => String(x.userId)).filter(Boolean);
+    const admins = await User.find({ _id: { $in: adminIds } })
+      .select("_id name email")
+      .lean();
+
+    const nameById = new Map(
+      (admins || []).map((u) => [String(u._id), String(u.name || u.email || "").trim() || null])
+    );
+
+    // 2) Transferir CHICA(admin) -> GRANDE(SA)
     let remaining = requested;
-    const transfers = []; // no exponemos nombres; sólo guardamos ids/montos si querés audit
+    const transfers = [];
+
     for (const it of byAdmin) {
       if (remaining <= 0) break;
+
+      const ownerId = it.userId; // ObjectId
+      const ownerIdStr = String(ownerId);
+
       const move = Math.min(remaining, Number(it.balance || 0));
       if (move <= 0) continue;
 
       const out = await createLedgerTransfer({
-        from: { userId: it.userId, accountCode: CAJA_CHICA },
+        from: { userId: ownerId, accountCode: CAJA_CHICA },
         to: { userId: sa._id, accountCode: CAJA_GRANDE },
         amount: move,
         currency,
         kind: wantAll ? "CAJA_GRANDE_INGRESO_ALL" : "CAJA_GRANDE_INGRESO",
         note,
-        extraDims: { performedBy: req.user._id, scope: "GLOBAL_CHICA" },
-        idemScope: `CHICA_AGREGADA->GRANDE:${String(
-          sa._id
-        )}:${currency}:${move}:${String(it.userId)}`,
+        extraDims: {
+          performedBy: String(req.user._id),
+          executedByUserId: String(req.user._id),
+          executedByName: executorName,
+          fromUserName: nameById.get(ownerIdStr) || null,
+          toUserName: saName,
+          scope: "GLOBAL_CHICA",
+        },
+        idemScope: `CHICA_AGREGADA->GRANDE:${String(sa._id)}:${currency}:${move}:${ownerIdStr}`,
       });
 
-      transfers.push({ moved: move, id: out?.id || null });
+      if (!out?.skipped) {
+        transfers.push({
+          moved: move,
+          fromUserId: ownerIdStr,
+          paymentId: out.paymentId,
+          idemKey: out.idemKey,
+          entryIds: out.entryIds || [],
+        });
+      }
+
       remaining -= move;
     }
 
@@ -2017,12 +2028,19 @@ export async function extraccionCajaGrande(req, res, next) {
     } = req.body || {};
 
     const ownerId = superAdminUserId || req.user._id;
-    const sa = await User.findById(ownerId).select("_id role").lean();
+
+    // ⬇️ traemos name/email para naming en ledger
+    const sa = await User.findById(ownerId).select("_id role name email").lean();
     if (!sa || sa.role !== "superAdmin") {
       return res
         .status(400)
         .json({ ok: false, message: "superAdminUserId inválido" });
     }
+
+    const executorName =
+      String(req.user?.name || req.user?.email || "").trim() || null;
+
+    const saName = String(sa?.name || sa?.email || "").trim() || null;
 
     let amount = Number(amountRaw);
     const shouldMoveAll = String(moveAll || "") === "1" || !Number(amount);
@@ -2053,8 +2071,16 @@ export async function extraccionCajaGrande(req, res, next) {
         ? "CAJA_GRANDE_EXTRACCION_ALL"
         : "CAJA_GRANDE_EXTRACCION",
       note,
-      extraDims: { performedBy: req.user._id },
-      idemScope: `${shouldMoveAll ? "ALL:" : ""}${sa._id}`,
+      extraDims: {
+        performedBy: String(req.user?._id || ""),
+        executedByUserId: String(req.user?._id || sa._id),
+        executedByName: executorName,
+        fromUserName: saName,
+        toUserName: saName,
+        scope: "CAJA_GRANDE->CAJA_SUPERADMIN",
+      },
+      // estable y compatible con idempotencia por minuto del helper
+      idemScope: `${shouldMoveAll ? "ALL:" : ""}${String(sa._id)}:${currency}`,
     });
 
     return res.status(201).json({
@@ -2070,7 +2096,6 @@ export async function extraccionCajaGrande(req, res, next) {
 
 export async function getGlobalCajasBalance(req, res, next) {
   try {
-    // Sólo superAdmin puede ver globales
     if (String(req.user?.role || "") !== "superAdmin") {
       return res.status(403).json({ ok: false, message: "Sólo superAdmin" });
     }
@@ -2078,8 +2103,6 @@ export async function getGlobalCajasBalance(req, res, next) {
     const fromDt = parseISODate(req.query.dateFrom);
     const toDt = parseISODate(req.query.dateTo, true);
 
-    // CAJA_GRANDE global = todas las entradas con accountCode CAJA_GRANDE (cualquier userId)
-    // CAJA_CHICA  global = todas las entradas con accountCode CAJA_CHICA  (cualquier userId)
     const matchBase = (acc) => ({
       accountCode: acc,
       ...(fromDt || toDt
@@ -2096,17 +2119,13 @@ export async function getGlobalCajasBalance(req, res, next) {
       LedgerEntry.aggregate([
         { $match: matchBase(CAJA_GRANDE) },
         { $group: { _id: null, debits: debitExpr, credits: creditExpr } },
-        {
-          $project: { _id: 0, balance: { $subtract: ["$debits", "$credits"] } },
-        },
-      ]),
+        { $project: { _id: 0, balance: { $subtract: ["$debits", "$credits"] } } },
+      ]).allowDiskUse(true),
       LedgerEntry.aggregate([
         { $match: matchBase(CAJA_CHICA) },
         { $group: { _id: null, debits: debitExpr, credits: creditExpr } },
-        {
-          $project: { _id: 0, balance: { $subtract: ["$debits", "$credits"] } },
-        },
-      ]),
+        { $project: { _id: 0, balance: { $subtract: ["$debits", "$credits"] } } },
+      ]).allowDiskUse(true),
     ]);
 
     const balances = {
@@ -2124,6 +2143,7 @@ export async function getGlobalCajasBalance(req, res, next) {
     next(err);
   }
 }
+
 export async function getArqueoGlobalTotals(req, res, next) {
   try {
     const accts = String(req.query.accountCodes || "")
@@ -2132,9 +2152,7 @@ export async function getArqueoGlobalTotals(req, res, next) {
       .filter(Boolean);
 
     if (!accts.length) {
-      return res
-        .status(400)
-        .json({ ok: false, message: "accountCodes requerido" });
+      return res.status(400).json({ ok: false, message: "accountCodes requerido" });
     }
 
     const fromDt = parseISODate(req.query.dateFrom);
@@ -2173,7 +2191,7 @@ export async function getArqueoGlobalTotals(req, res, next) {
           paymentsCount: { $size: "$paymentsSet" },
         },
       },
-    ]);
+    ]).allowDiskUse(true);
 
     res.json({
       ok: true,
@@ -2197,14 +2215,8 @@ export async function getArqueoGlobalTotals(req, res, next) {
 
 export async function getCollectorCommissionSummaryAdmin(req, res) {
   try {
-    const {
-      userId, // _id Mongo del cobrador (User)
-      idCobrador, // opcional: idCobrador numérico
-      dateFrom, // opcional: YYYY-MM-DD
-      dateTo, // opcional: YYYY-MM-DD
-    } = req.query;
+    const { userId, idCobrador, dateFrom, dateTo } = req.query;
 
-    // ───────────────────────── Seguridad básica ─────────────────────────
     const viewerRole = String(req.user?.role || "").trim();
     if (!["admin", "superAdmin"].includes(viewerRole)) {
       return res.status(403).json({
@@ -2213,15 +2225,412 @@ export async function getCollectorCommissionSummaryAdmin(req, res) {
       });
     }
 
-    // Helper local para días entre fechas (A → B, en enteros)
-    const diffInDays = (from, to) => {
-      if (!from || !to) return 0;
-      const a = new Date(from);
-      const b = new Date(to);
-      if (Number.isNaN(a.getTime()) || Number.isNaN(b.getTime())) return 0;
-      const ms = b.getTime() - a.getTime();
-      return Math.max(0, Math.floor(ms / (1000 * 60 * 60 * 24)));
+    // ───────────────── Buscar cobrador ─────────────────
+    let collectorUser = null;
+
+    if (userId && isObjectIdLike(userId)) {
+      collectorUser = await User.findById(userId)
+        .select("name email role idCobrador porcentajeCobrador commissionGraceDays commissionPenaltyPerDay")
+        .lean();
+    } else if (idCobrador != null) {
+      const idCobStr = String(idCobrador);
+      collectorUser = await User.findOne({ role: "cobrador", idCobrador: idCobStr })
+        .select("name email role idCobrador porcentajeCobrador commissionGraceDays commissionPenaltyPerDay")
+        .lean();
+    }
+
+    if (!collectorUser) {
+      return res.status(404).json({ ok: false, message: "No se encontró el cobrador indicado." });
+    }
+
+    const myCollectorId = Number(collectorUser.idCobrador);
+    if (!Number.isFinite(myCollectorId) || myCollectorId <= 0) {
+      return res.status(400).json({ ok: false, message: "El cobrador no tiene un idCobrador numérico válido." });
+    }
+    const myCollectorIdStr = String(myCollectorId);
+
+    // ───────────────── Rango fechas / período ─────────────────
+    const now = new Date();
+
+    let rangeStart = normalizeDateStart(dateFrom);
+    let rangeEnd = normalizeDateEnd(dateTo);
+
+    if (!rangeStart || !rangeEnd) {
+      const y = now.getFullYear();
+      const m = now.getMonth();
+      rangeStart = new Date(y, m, 1, 0, 0, 0, 0);
+      rangeEnd = new Date(y, m + 1, 0, 23, 59, 59, 999);
+    }
+
+    const period = yyyymmAR(rangeStart);
+    const year = rangeStart.getFullYear();
+    const month = rangeStart.getMonth();
+    const label = `${monthNamesEs[month] || "Mes"} ${year}`.replace(/^\w/, (c) => c.toUpperCase());
+
+    const daysInPeriod = new Date(year, month + 1, 0).getDate();
+    const daysElapsed =
+      now.getFullYear() === year && now.getMonth() === month ? now.getDate() : daysInPeriod;
+    const daysRemaining = Math.max(daysInPeriod - daysElapsed, 0);
+
+    const countWorkingDays = () => {
+      let total = 0;
+      let elapsed = 0;
+
+      for (let d = 1; d <= daysInPeriod; d++) {
+        const dt = new Date(year, month, d);
+        const day = dt.getDay();
+        const isWorking = day >= 1 && day <= 6;
+        if (!isWorking) continue;
+
+        total++;
+        if (now.getFullYear() === year && now.getMonth() === month && d <= now.getDate()) elapsed++;
+        else if (now.getFullYear() > year || now.getMonth() > month) elapsed = total;
+      }
+      return { total, elapsed, remaining: Math.max(total - elapsed, 0) };
     };
+
+    const { total: workingDaysTotal, elapsed: workingDaysElapsed, remaining: workingDaysRemaining } =
+      countWorkingDays();
+
+    // ───────────────── Config comisión ─────────────────
+    let baseCommissionRate = 0;
+    let graceDays = 7;
+    let penaltyPerDay = 0;
+
+    const rawPercent = collectorUser.porcentajeCobrador;
+    if (typeof rawPercent === "number" && rawPercent > 0) {
+      baseCommissionRate = rawPercent <= 1 ? rawPercent : rawPercent / 100;
+    }
+
+    if (
+      collectorUser?.commissionGraceDays != null &&
+      Number.isFinite(Number(collectorUser.commissionGraceDays))
+    ) {
+      graceDays = Number(collectorUser.commissionGraceDays);
+    }
+
+    const rawPenalty = collectorUser.commissionPenaltyPerDay;
+    if (typeof rawPenalty === "number" && rawPenalty > 0) {
+      penaltyPerDay = rawPenalty <= 1 ? rawPenalty : rawPenalty / 100; // ✅ decimal por día
+    }
+
+    // ───────────────── Clientes asignados + cuota vigente (esperado) ─────────────────
+    const clientsAgg = await Cliente.aggregate([
+      {
+        $match: {
+          $or: [{ idCobrador: myCollectorId }, { idCobrador: myCollectorIdStr }],
+        },
+      },
+      {
+        $addFields: {
+          createdAtSafe: { $ifNull: ["$createdAt", { $toDate: "$_id" }] },
+          _rankTitular: { $cond: [{ $eq: ["$rol", "TITULAR"] }, 0, 1] },
+          _rankIntegrante: {
+            $cond: [
+              { $and: [{ $isNumber: "$integrante" }, { $gte: ["$integrante", 0] }] },
+              "$integrante",
+              9999,
+            ],
+          },
+          _cuotaVigente: {
+            $cond: [
+              { $eq: [{ $ifNull: ["$usarCuotaIdeal", false] }, true] },
+              { $ifNull: ["$cuotaIdeal", 0] },
+              { $ifNull: ["$cuota", 0] },
+            ],
+          },
+          __isActive: {
+            $and: [
+              { $ne: [{ $type: "$baja" }, "date"] },
+              {
+                $or: [{ $eq: ["$activo", true] }, { $not: [{ $eq: ["$activo", false] }] }],
+              },
+            ],
+          },
+        },
+      },
+      {
+        $sort: {
+          idCliente: 1,
+          _rankTitular: 1,
+          _rankIntegrante: 1,
+          createdAtSafe: 1,
+          _id: 1,
+        },
+      },
+      {
+        $group: {
+          _id: "$idCliente",
+          firstDoc: { $first: "$$ROOT" },
+          cuotaVigente: { $first: "$_cuotaVigente" },
+          isActive: { $max: "$__isActive" },
+        },
+      },
+      { $match: { isActive: true } },
+      {
+        $group: {
+          _id: null,
+          assignedClients: { $sum: 1 },
+          totalChargeNow: { $sum: "$cuotaVigente" },
+        },
+      },
+    ]).allowDiskUse(true);
+
+    const assignedClients = clientsAgg?.[0]?.assignedClients || 0;
+    const totalChargeNow = clientsAgg?.[0]?.totalChargeNow || 0;
+
+    // ───────────────── Movimientos cliente → cobrador (base real) ─────────────────
+    // Agrupamos por paymentId si existe, sino caemos a _id como “pseudo pago”.
+    const ledgerAgg = await LedgerEntry.aggregate([
+      {
+        $match: {
+          accountCode: "CAJA_COBRADOR",
+          side: "debit",
+          "dimensions.idCliente": { $exists: true, $ne: null },
+          $or: [
+            { "dimensions.idCobrador": myCollectorId },
+            { "dimensions.idCobrador": myCollectorIdStr },
+          ],
+          $expr: {
+            $and: [
+              { $gte: [{ $ifNull: ["$postedAt", "$createdAt"] }, rangeStart] },
+              { $lte: [{ $ifNull: ["$postedAt", "$createdAt"] }, rangeEnd] },
+            ],
+          },
+        },
+      },
+      {
+        $addFields: {
+          __dt: { $ifNull: ["$postedAt", "$createdAt"] },
+          __pid: { $ifNull: ["$paymentId", "$_id"] },
+        },
+      },
+      {
+        $group: {
+          _id: "$__pid",
+          amount: { $sum: "$amount" },
+          collectedAt: { $min: "$__dt" },
+          clients: { $addToSet: "$dimensions.idCliente" },
+        },
+      },
+    ]).allowDiskUse(true);
+
+    const totalCollectedThisPeriod = (ledgerAgg || []).reduce(
+      (s, r) => s + Number(r?.amount || 0),
+      0
+    );
+
+    const clientsSet = new Set();
+    for (const r of ledgerAgg || []) {
+      for (const c of r?.clients || []) clientsSet.add(String(c));
+    }
+
+    const clientsWithPayment = clientsSet.size;
+    const clientsWithoutPayment = Math.max(assignedClients - clientsWithPayment, 0);
+
+    // ───────────────── Saldo actual en mano del cobrador ─────────────────
+    const cashAccounts = ["CAJA_COBRADOR", "A_RENDIR_COBRADOR"];
+
+    const balanceAgg = await LedgerEntry.aggregate([
+      {
+        $match: {
+          accountCode: { $in: cashAccounts },
+          $or: [
+            { "dimensions.idCobrador": myCollectorId },
+            { "dimensions.idCobrador": myCollectorIdStr },
+          ],
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          debits: { $sum: { $cond: [{ $eq: ["$side", "debit"] }, "$amount", 0] } },
+          credits: { $sum: { $cond: [{ $eq: ["$side", "credit"] }, "$amount", 0] } },
+        },
+      },
+    ]).allowDiskUse(true);
+
+    const debits = balanceAgg?.[0]?.debits || 0;
+    const credits = balanceAgg?.[0]?.credits || 0;
+    const collectorBalance = debits - credits;
+
+    // ───────────────── Comisiones (NUEVO) ─────────────────
+    const expectedCommission = totalChargeNow * baseCommissionRate;
+
+    // total sin penalidad (referencia)
+    const totalCommissionNoPenalty = totalCollectedThisPeriod * baseCommissionRate;
+
+    // total con penalidad por “pago” (bucket)
+    let totalCommission = 0;
+    let totalPenaltyDaysApplied = 0;
+    let avgEffectiveRate = baseCommissionRate;
+
+    if (ledgerAgg?.length) {
+      let weightedRateSum = 0;
+      let weightedAmountSum = 0;
+
+      for (const p of ledgerAgg) {
+        const amt = Number(p?.amount || 0);
+        const dt = p?.collectedAt ? new Date(p.collectedAt) : null;
+
+        if (!amt || !dt || Number.isNaN(dt.getTime())) continue;
+
+        const daysSince = diffInDays(dt, now);
+        const penaltyDays = Math.max(0, Number(daysSince) - Number(graceDays || 0));
+        const effectiveRate = Math.max(0, baseCommissionRate - penaltyPerDay * penaltyDays);
+
+        totalPenaltyDaysApplied += penaltyDays;
+        totalCommission += amt * effectiveRate;
+
+        weightedRateSum += effectiveRate * amt;
+        weightedAmountSum += amt;
+      }
+
+      avgEffectiveRate = weightedAmountSum > 0 ? weightedRateSum / weightedAmountSum : baseCommissionRate;
+    }
+
+    // ───────────────── Lo ya abonado (robusto: kind o dimensions.kind) ─────────────────
+    const paidAgg = await LedgerEntry.aggregate([
+      {
+        $match: {
+          accountCode: "COMISION_COBRADOR",
+          side: "debit",
+          $or: [
+            { kind: "commission_payout" },
+            { "dimensions.kind": "commission_payout" },
+          ],
+          $or: [
+            { "dimensions.idCobrador": myCollectorId },
+            { "dimensions.idCobrador": myCollectorIdStr },
+          ],
+          $expr: {
+            $and: [
+              { $gte: [{ $ifNull: ["$postedAt", "$createdAt"] }, rangeStart] },
+              { $lte: [{ $ifNull: ["$postedAt", "$createdAt"] }, rangeEnd] },
+            ],
+          },
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          totalPaid: { $sum: "$amount" },
+        },
+      },
+    ]).allowDiskUse(true);
+
+    const alreadyPaid = paidAgg?.[0]?.totalPaid || 0;
+    const pendingCommission = Math.max(totalCommission - alreadyPaid, 0);
+
+    const rootAmounts = {
+      expectedCommission,
+      totalCommission,
+      totalCommissionNoPenalty,
+      alreadyPaid,
+      pendingCommission,
+    };
+
+    return res.json({
+      ok: true,
+      data: {
+        collector: {
+          userId: collectorUser._id,
+          name: collectorUser.name || null,
+          email: collectorUser.email || null,
+          idCobrador: myCollectorId,
+        },
+        month: {
+          period,
+          label,
+          daysInPeriod,
+          daysElapsed,
+          daysRemaining,
+          workingDaysTotal,
+          workingDaysElapsed,
+          workingDaysRemaining,
+          totalChargeNow,
+          totalCollectedThisPeriod,
+          clientsWithPayment,
+          clientsWithoutPayment,
+        },
+        balance: { collectorBalance },
+
+        // Para CollectorCommissionSection
+        amounts: rootAmounts,
+
+        // Para CollectorDetailSection
+        commissions: {
+          config: {
+            basePercent: baseCommissionRate,
+            graceDays,
+            penaltyPerDay,
+          },
+          amounts: rootAmounts,
+          meta: {
+            avgEffectiveRate,
+            totalPenaltyDaysApplied,
+            paymentsBuckets: ledgerAgg?.length || 0,
+          },
+        },
+      },
+    });
+  } catch (err) {
+    console.error("getCollectorCommissionSummaryAdmin error:", err);
+    return res.status(500).json({
+      ok: false,
+      message: "Error al calcular la comisión del cobrador.",
+      error: err?.message,
+    });
+  }
+}
+
+
+/**
+ * POST /api/admin/collector-commission/pay
+ * Permisos: admin / superAdmin
+ * Body:
+ *  - userId | idCobrador   (identifican al cobrador)
+ *  - dateFrom, dateTo      (rango del período; si faltan, toma mes actual)
+ *  - amount                (opcional; si no viene o es >= pendiente => paga todo lo pendiente)
+ *  - currency              (default "ARS")
+ *  - note                  (opcional)
+ *  - sourceAccountCode     (opcional; admin: CAJA_ADMIN | CAJA_CHICA; SA: CAJA_GRANDE | CAJA_CHICA)
+ */
+// Pago de comisión al cobrador
+export async function payCollectorCommissionAdmin(req, res) {
+  try {
+    const {
+      userId, // _id Mongo del cobrador (User)
+      idCobrador, // opcional: idCobrador numérico
+      dateFrom, // opcional: YYYY-MM-DD
+      dateTo, // opcional: YYYY-MM-DD
+      currency = "ARS",
+      note = "",
+      sourceAccountCode, // opcional: CAJA_ADMIN / CAJA_CHICA / CAJA_GRANDE según rol
+    } = req.body || {};
+
+    // ───────────────────────── Seguridad básica ─────────────────────────
+    const viewerRole = String(req.user?.role || "").trim();
+    if (!["admin", "superAdmin"].includes(viewerRole)) {
+      return res.status(403).json({
+        ok: false,
+        message: "Solo admin / superAdmin pueden pagar comisiones.",
+      });
+    }
+
+    // ───────────────── Cuenta/usuario ejecutor ─────────────────
+    const sourceUserId = req.user?._id
+      ? new mongoose.Types.ObjectId(String(req.user._id))
+      : null;
+
+    if (!sourceUserId) {
+      return res
+        .status(403)
+        .json({ ok: false, message: "Sesión inválida para pagar comisión." });
+    }
+
+    const executorName =
+      String(req.user?.name || req.user?.email || "").trim() || "ADMINISTRACIÓN";
 
     // ───────────────────────── Buscar cobrador ─────────────────────────
     let collectorUser = null;
@@ -2258,6 +2667,10 @@ export async function getCollectorCommissionSummaryAdmin(req, res) {
         message: "El cobrador no tiene un idCobrador numérico válido.",
       });
     }
+    const myCollectorIdStr = String(myCollectorId);
+
+    const collectorDisplayName =
+      String(collectorUser.name || "").trim() || `Cobrador #${myCollectorId}`;
 
     // ─────────────────────── Rango de fechas / período ───────────────────────
     const now = new Date();
@@ -2265,7 +2678,7 @@ export async function getCollectorCommissionSummaryAdmin(req, res) {
     let rangeStart = normalizeDateStart(dateFrom);
     let rangeEnd = normalizeDateEnd(dateTo);
 
-    // Si no mandan rango, usamos el mes actual
+    // Si no mandan rango, usamos el mes actual completo
     if (!rangeStart || !rangeEnd) {
       const yearNow = now.getFullYear();
       const monthNow = now.getMonth(); // 0–11
@@ -2273,61 +2686,10 @@ export async function getCollectorCommissionSummaryAdmin(req, res) {
       rangeEnd = new Date(yearNow, monthNow + 1, 0, 23, 59, 59, 999);
     }
 
-    // El "period" lo tomamos del inicio del rango (YYYY-MM)
-    const period = yyyymmAR(rangeStart);
-    const year = rangeStart.getFullYear();
-    const month = rangeStart.getMonth();
-    const label = `${monthNamesEs[month] || "Mes"} ${year}`.replace(
-      /^\w/,
-      (c) => c.toUpperCase()
-    );
+    const period = yyyymmAR(rangeStart); // "YYYY-MM"
 
-    // Días del calendario del período (NO es crítico, pero ayuda en UI)
-    const daysInPeriod = new Date(year, month + 1, 0).getDate();
-    const daysElapsed =
-      now.getFullYear() === year && now.getMonth() === month
-        ? now.getDate()
-        : daysInPeriod;
-    const daysRemaining = Math.max(daysInPeriod - daysElapsed, 0);
-
-    // Días hábiles (lun–sáb)
-    const countWorkingDays = () => {
-      let total = 0;
-      let elapsed = 0;
-
-      for (let d = 1; d <= daysInPeriod; d++) {
-        const dt = new Date(year, month, d);
-        const day = dt.getDay(); // 0 = dom, 1 = lun, ..., 6 = sáb
-        const isWorking = day >= 1 && day <= 6; // lun–sáb
-
-        if (!isWorking) continue;
-        total++;
-
-        if (
-          now.getFullYear() === year &&
-          now.getMonth() === month &&
-          d <= now.getDate()
-        ) {
-          elapsed++;
-        } else if (now.getFullYear() > year || now.getMonth() > month) {
-          // período ya pasó por completo
-          elapsed = total;
-        }
-      }
-      const remaining = Math.max(total - elapsed, 0);
-      return { total, elapsed, remaining };
-    };
-
-    const {
-      total: workingDaysTotal,
-      elapsed: workingDaysElapsed,
-      remaining: workingDaysRemaining,
-    } = countWorkingDays();
-
-    // ───────────────────── Config de comisión (User) ─────────────────────
+    // ───────────────── Config de comisión (User) ─────────────────
     let baseCommissionRate = 0; // decimal (0.05 = 5 %)
-    let graceDays = 7;
-    let penaltyPerDay = 0;
 
     const rawPercent = collectorUser.porcentajeCobrador;
     if (typeof rawPercent === "number" && rawPercent > 0) {
@@ -2335,224 +2697,71 @@ export async function getCollectorCommissionSummaryAdmin(req, res) {
       baseCommissionRate = rawPercent <= 1 ? rawPercent : rawPercent / 100;
     }
 
-    if (
-      collectorUser &&
-      collectorUser.commissionGraceDays != null &&
-      Number.isFinite(Number(collectorUser.commissionGraceDays))
-    ) {
-      graceDays = Number(collectorUser.commissionGraceDays);
+    if (!baseCommissionRate) {
+      return res.status(409).json({
+        ok: false,
+        message:
+          "El cobrador no tiene porcentaje de comisión configurado (> 0).",
+      });
     }
 
-    const rawPenalty = collectorUser.commissionPenaltyPerDay;
-    if (typeof rawPenalty === "number" && rawPenalty > 0) {
-      // Soporta 0.1 = 10% de la TASA por día, o 10 = 10% también
-      penaltyPerDay = rawPenalty <= 1 ? rawPenalty : rawPenalty / 100;
-    }
-
-    // ───────────────── Clientes asignados + cuota vigente ─────────────────
-    const clientsAgg = await Cliente.aggregate([
-      { $match: { idCobrador: myCollectorId } },
-
-      {
-        $addFields: {
-          createdAtSafe: { $ifNull: ["$createdAt", { $toDate: "$_id" }] },
-          _rankTitular: { $cond: [{ $eq: ["$rol", "TITULAR"] }, 0, 1] },
-          _rankIntegrante: {
-            $cond: [
-              {
-                $and: [
-                  { $isNumber: "$integrante" },
-                  { $gte: ["$integrante", 0] },
-                ],
-              },
-              "$integrante",
-              9999,
-            ],
-          },
-          _cuotaVigente: {
-            $cond: [
-              { $eq: [{ $ifNull: ["$usarCuotaIdeal", false] }, true] },
-              { $ifNull: ["$cuotaIdeal", 0] },
-              { $ifNull: ["$cuota", 0] },
-            ],
-          },
-          __isActive: {
-            $and: [
-              { $ne: [{ $type: "$baja" }, "date"] },
-              {
-                $or: [
-                  { $eq: ["$activo", true] },
-                  { $not: [{ $eq: ["$activo", false] }] },
-                ],
-              },
-            ],
-          },
-        },
-      },
-
-      {
-        $sort: {
-          idCliente: 1,
-          _rankTitular: 1,
-          _rankIntegrante: 1,
-          createdAtSafe: 1,
-          _id: 1,
-        },
-      },
-
-      {
-        $group: {
-          _id: "$idCliente",
-          firstDoc: { $first: "$$ROOT" },
-          cuotaVigente: { $first: "$_cuotaVigente" },
-          isActive: { $max: "$__isActive" },
-        },
-      },
-
-      { $match: { isActive: true } },
-
-      {
-        $group: {
-          _id: null,
-          assignedClients: { $sum: 1 },
-          totalChargeNow: { $sum: "$cuotaVigente" },
-        },
-      },
-    ]).allowDiskUse(true);
-
-    const assignedClients = clientsAgg?.[0]?.assignedClients || 0;
-    const totalChargeNow = clientsAgg?.[0]?.totalChargeNow || 0;
-
-    // ───────────────── Pagos del período + comisión pago a pago ─────────────────
-    const paymentsAgg = await Payment.aggregate([
+    // ───────────────── Base real de comisión: lo cobrado a clientes ─────────────────
+    const ledgerAgg = await LedgerEntry.aggregate([
       {
         $match: {
-          "collector.idCobrador": myCollectorId,
-          status: { $in: ["posted", "settled"] },
+          accountCode: "CAJA_COBRADOR",
+          side: "debit",
+          "dimensions.idCliente": { $exists: true, $ne: null }, // pagos de clientes
+          $or: [
+            { "dimensions.idCobrador": myCollectorId },
+            { "dimensions.idCobrador": myCollectorIdStr },
+          ],
           $expr: {
             $and: [
-              {
-                $gte: [{ $ifNull: ["$postedAt", "$createdAt"] }, rangeStart],
-              },
+              { $gte: [{ $ifNull: ["$postedAt", "$createdAt"] }, rangeStart] },
               { $lte: [{ $ifNull: ["$postedAt", "$createdAt"] }, rangeEnd] },
             ],
           },
         },
       },
-      { $unwind: "$allocations" },
-      {
-        $match: {
-          "allocations.period": period, // solo lo imputado a este período
-        },
-      },
-      {
-        $project: {
-          _id: 1,
-          // Fecha BASE para calcular la antigüedad del pago:
-          // usamos createdAt explícitamente (lo que vos pediste),
-          // y dejamos postedAt por si en algún momento lo necesitás en UI.
-          paymentDate: "$createdAt",
-          postedAt: { $ifNull: ["$postedAt", "$createdAt"] },
-          amountApplied: "$allocations.amountApplied",
-          "cliente.idCliente": 1,
-        },
-      },
-    ]).allowDiskUse(true);
-
-    const clientsSet = new Set();
-    let totalCollectedThisPeriod = 0;
-    let totalCommissionIdeal = 0; // sin penalidad
-    let totalCommissionDiscounted = 0; // con penalidad pago a pago
-
-    for (const p of paymentsAgg) {
-      const clientId = p.cliente?.idCliente;
-      if (clientId != null) clientsSet.add(clientId);
-
-      const applied = Number(p.amountApplied) || 0;
-      totalCollectedThisPeriod += applied;
-
-      const idealRate = baseCommissionRate;
-      const idealCommission = applied * idealRate;
-      totalCommissionIdeal += idealCommission;
-
-      // ── Cálculo del % efectivo para ESTE pago ──
-      let effectiveRate = idealRate;
-
-      if (idealRate > 0 && penaltyPerDay > 0) {
-        const baseDate = p.paymentDate || p.postedAt || null; // createdAt como prioridad
-        if (baseDate) {
-          const daysHeld = diffInDays(baseDate, now);
-
-          if (daysHeld > graceDays) {
-            const extraDays = daysHeld - graceDays;
-
-            // penaltyPerDay = % de la TASA por día
-            // ej: tasa 5% (0.05), penaltyPerDay 0.1 = 10% de la tasa/día:
-            //   día 1 después de gracia → factor = 1 - 0.1 = 0.9 → 4.5%
-            //   día 2 después de gracia → factor = 1 - 0.2 = 0.8 → 4.0%
-            const reductionFactor = penaltyPerDay * extraDays;
-            const effectiveFactor = Math.max(0, 1 - reductionFactor);
-
-            effectiveRate = idealRate * effectiveFactor;
-          }
-        }
-      }
-
-      const discountedCommission = applied * effectiveRate;
-      totalCommissionDiscounted += discountedCommission;
-    }
-
-    const clientsWithPayment = clientsSet.size;
-    const clientsWithoutPayment = Math.max(
-      assignedClients - clientsWithPayment,
-      0
-    );
-
-    // ───────────────── Saldo actual en mano del cobrador (caja) ─────────────────
-    const cashAccounts = ["CAJA_COBRADOR", "A_RENDIR_COBRADOR"];
-
-    const balanceAgg = await LedgerEntry.aggregate([
-      {
-        $match: {
-          "dimensions.idCobrador": myCollectorId,
-          accountCode: { $in: cashAccounts },
-        },
-      },
       {
         $group: {
           _id: null,
-          debits: {
-            $sum: {
-              $cond: [{ $eq: ["$side", "debit"] }, "$amount", 0],
-            },
-          },
-          credits: {
-            $sum: {
-              $cond: [{ $eq: ["$side", "credit"] }, "$amount", 0],
-            },
-          },
+          totalCollected: { $sum: "$amount" },
         },
       },
     ]).allowDiskUse(true);
 
-    const debits = balanceAgg?.[0]?.debits || 0;
-    const credits = balanceAgg?.[0]?.credits || 0;
-    const collectorBalance = debits - credits;
+    const totalCollectedThisPeriod = ledgerAgg?.[0]?.totalCollected || 0;
+    const totalCommission = totalCollectedThisPeriod * baseCommissionRate;
 
-    // ───────────────── Comisiones globales ─────────────────
-    const expectedCommission = totalChargeNow * baseCommissionRate; // si cobrara toda la cartera al % completo
-    const currentCommission = totalCommissionDiscounted; // con penalidad pago por pago
+    if (totalCommission <= 0) {
+      return res.status(409).json({
+        ok: false,
+        message:
+          "No hay base de cobros del cobrador para calcular comisión en este período.",
+        details: {
+          totalCollectedThisPeriod,
+          commissionRate: baseCommissionRate,
+        },
+      });
+    }
 
-    // ───────────────── Lo ya pagado como comisión (ledger) ─────────────────
+    // ───────────────── Lo ya pagado como comisión ─────────────────
     const paidAgg = await LedgerEntry.aggregate([
       {
         $match: {
+          accountCode: "COMISION_COBRADOR",
+          side: "debit",
           kind: "commission_payout",
-          "dimensions.idCobrador": myCollectorId,
+          $or: [
+            { "dimensions.idCobrador": myCollectorId },
+            { "dimensions.idCobrador": myCollectorIdStr },
+          ],
           $expr: {
             $and: [
-              { $gte: ["$postedAt", rangeStart] },
-              { $lte: ["$postedAt", rangeEnd] },
+              { $gte: [{ $ifNull: ["$postedAt", "$createdAt"] }, rangeStart] },
+              { $lte: [{ $ifNull: ["$postedAt", "$createdAt"] }, rangeEnd] },
             ],
           },
         },
@@ -2560,63 +2769,149 @@ export async function getCollectorCommissionSummaryAdmin(req, res) {
       {
         $group: {
           _id: null,
-          totalPaid: { $sum: "$amount" },
+          totalPaid: {
+            $sum: { $cond: [{ $eq: ["$side", "debit"] }, "$amount", 0] },
+          },
         },
       },
     ]).allowDiskUse(true);
 
     const alreadyPaid = paidAgg?.[0]?.totalPaid || 0;
-    const pendingCommission = Math.max(currentCommission - alreadyPaid, 0);
+    const pendingCommission = Math.max(totalCommission - alreadyPaid, 0);
 
-    // ───────────────── Respuesta ─────────────────
-    return res.json({
+    if (pendingCommission <= 0) {
+      return res.status(409).json({
+        ok: false,
+        message: "No hay comisión pendiente para pagar en el período indicado.",
+        details: { totalCommission, alreadyPaid },
+      });
+    }
+
+    // ───────────────── Cuenta origen (admin/superAdmin) ─────────────────
+    const allowedForAdmin = ["CAJA_ADMIN", "CAJA_CHICA"];
+    const allowedForSuper = ["CAJA_ADMIN", "CAJA_CHICA", "CAJA_GRANDE"];
+
+    const defaultSourceAccount =
+      viewerRole === "superAdmin" ? "CAJA_GRANDE" : "CAJA_ADMIN";
+
+    let fromAccount = String(sourceAccountCode || defaultSourceAccount).trim();
+    const allowedAccounts =
+      viewerRole === "superAdmin" ? allowedForSuper : allowedForAdmin;
+
+    if (!allowedAccounts.includes(fromAccount)) {
+      fromAccount = defaultSourceAccount;
+    }
+
+    // Chequeo de saldo en cuenta origen
+    const sourceBalance = await getBalance({
+      userId: sourceUserId,
+      accountCode: fromAccount,
+      currency,
+    });
+
+    if (sourceBalance + 1e-6 < pendingCommission) {
+      return res.status(409).json({
+        ok: false,
+        message:
+          "Saldo insuficiente en la cuenta origen para pagar la comisión.",
+        available: sourceBalance,
+        requested: pendingCommission,
+      });
+    }
+
+    // ───────────────── Asiento en ledger: ORIGEN → COMISION_COBRADOR ─────────────────
+    // ✅ NUEVO ESQUEMA (para que listAdminLedgerEntries sea simple):
+    // guardamos from/to explícitos + ejecutor (audit)
+    const extraDims = {
+      idCobrador: myCollectorId,
+
+      // audit
+      executedByUserId: String(sourceUserId),
+      executedByName: executorName,
+
+      // ✅ principal (lo que usará el listado)
+      fromUserId: String(sourceUserId),
+      toUserId: String(collectorUser._id),
+      fromUserName: executorName,
+      toUserName: collectorDisplayName,
+
+      // opcional, útil para debug/filtrado futuro
+      fromAccountCode: fromAccount,
+      toAccountCode: "COMISION_COBRADOR",
+      period,
+    };
+
+    const transferResult = await createLedgerTransfer({
+      from: { userId: sourceUserId, accountCode: fromAccount },
+      to: { userId: collectorUser._id, accountCode: "COMISION_COBRADOR" },
+      amount: pendingCommission,
+      currency,
+      kind: "commission_payout",
+      note,
+      extraDims,
+      idemScope: `commission_payout:${collectorUser._id}:${period}:${fromAccount}`,
+    });
+
+    const newAlreadyPaid = alreadyPaid + pendingCommission;
+    const pendingAfter = Math.max(totalCommission - newAlreadyPaid, 0);
+
+    return res.status(201).json({
       ok: true,
+      message: "Comisión abonada al cobrador.",
       data: {
         collector: {
           userId: collectorUser._id,
+          idCobrador: myCollectorId,
           name: collectorUser.name || null,
           email: collectorUser.email || null,
-          idCobrador: myCollectorId,
         },
-        month: {
-          period, // "YYYY-MM"
-          label,
-          daysInPeriod,
-          daysElapsed,
-          daysRemaining,
-          workingDaysTotal,
-          workingDaysElapsed,
-          workingDaysRemaining,
-          totalChargeNow,
-          totalCollectedThisPeriod,
-          clientsWithPayment,
-          clientsWithoutPayment,
-        },
-        balance: {
-          collectorBalance,
+        period,
+        range: { from: rangeStart, to: rangeEnd },
+        amounts: {
+          totalCommission,
+          totalCommissionNoPenalty: totalCommission,
+          alreadyPaidBefore: alreadyPaid,
+          paidNow: pendingCommission,
+          alreadyPaidAfter: newAlreadyPaid,
+          pendingAfter,
         },
         commissions: {
-          config: {
-            basePercent: baseCommissionRate, // decimal (0.05 = 5%)
-            graceDays,
-            penaltyPerDay, // % de la TASA por día
-          },
+          config: { basePercent: baseCommissionRate },
           amounts: {
-            expectedCommission, // si cobrara toda la cartera en término
-            totalCommission: currentCommission, // “debería cobrar” HOY, con castigo por demora
-            totalCommissionNoPenalty: totalCommissionIdeal, // referencia sin castigo
-            alreadyPaid, // ya pagado en este rango (kind=commission_payout)
-            pendingCommission, // lo lógico a pagar ahora
+            totalCommission,
+            totalCommissionNoPenalty: totalCommission,
+            alreadyPaid: newAlreadyPaid,
+            pendingCommission: pendingAfter,
           },
+        },
+        ledger: transferResult,
+        source: {
+          userId: sourceUserId,
+          accountCode: fromAccount,
+          balanceBefore: sourceBalance,
+          balanceAfter: sourceBalance - pendingCommission,
+        },
+        executedBy: {
+          userId: sourceUserId,
+          name: executorName,
         },
       },
     });
   } catch (err) {
-    console.error("getCollectorCommissionSummaryAdmin error:", err);
+    console.error("payCollectorCommissionAdmin error:", err);
     return res.status(500).json({
       ok: false,
-      message: "Error al calcular la comisión del cobrador.",
+      message: "Error al pagar la comisión del cobrador.",
       error: err?.message,
     });
   }
 }
+
+
+
+
+
+
+
+
+
